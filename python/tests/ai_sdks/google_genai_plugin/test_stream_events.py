@@ -183,7 +183,12 @@ async def test_generate_content_stream_is_bracketed_as_a_model_interaction(
 
     interaction_id = recorder.events[0].model_interaction_id
     assert recorder.events == [
-        ModelInteractionStarted(model_interaction_id=interaction_id, model="gemini-x"),
+        ModelInteractionStarted(
+            model_interaction_id=interaction_id,
+            model="gemini-x",
+            retry_key="test-run/test",
+            attempt=1,
+        ),
         ReplyDelta(model_interaction_id=interaction_id, text="Hel"),
         ReplyDelta(model_interaction_id=interaction_id, text="lo"),
         ModelInteractionEnded(
@@ -192,6 +197,8 @@ async def test_generate_content_stream_is_bracketed_as_a_model_interaction(
             usage=TokenUsage(
                 input_tokens=5, output_tokens=2, thought_tokens=3, total_tokens=10
             ),
+            outcome="ok",
+            response_started=True,
         ),
     ]
 
@@ -206,8 +213,20 @@ async def test_failed_generate_content_stream_still_ends_the_interaction(
 
     interaction_id = recorder.events[0].model_interaction_id
     assert recorder.events == [
-        ModelInteractionStarted(model_interaction_id=interaction_id, model="gemini-x"),
+        ModelInteractionStarted(
+            model_interaction_id=interaction_id,
+            model="gemini-x",
+            retry_key="test-run/test",
+            attempt=1,
+        ),
+        # The 400 arrives before any response data: non-retryable, and it cost nothing.
         ModelInteractionEnded(
-            model_interaction_id=interaction_id, model="gemini-x", usage=None
+            model_interaction_id=interaction_id,
+            model="gemini-x",
+            usage=None,
+            outcome="error",
+            error="ClientError: Gemini API returned 400: bad",
+            will_retry=False,
+            response_started=False,
         ),
     ]

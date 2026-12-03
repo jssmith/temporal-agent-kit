@@ -29,13 +29,16 @@ from google.genai.types import HttpResponse as SdkHttpResponse
 from temporalio import activity
 
 from temporal_agent_kit.agent_protocol import (
-    ModelInteractionEnded,
-    ModelInteractionStarted,
     ReplyDelta,
     TokenUsage,
 )
 from temporal_agent_kit.agent_workflow import AgentWorkflowRunner, TurnEventPublisher
 from temporal_agent_kit.ai_sdks.google_genai_plugin._errors import translate_gemini_errors
+from temporal_agent_kit.ai_sdks.integration_helpers import (
+    ModelCallAttempt,
+    model_interaction_ended,
+    model_interaction_started,
+)
 from temporal_agent_kit.ai_sdks.google_genai_plugin._interactions_activity import (
     make_gemini_interactions_create_streamed,
 )
@@ -59,6 +62,7 @@ class _ModelCall:
         self.id = str(uuid.uuid4())
         self.usage: TokenUsage | None = None
         self.publisher = publisher
+        self.attempt = ModelCallAttempt()
 
     @classmethod
     @asynccontextmanager
@@ -72,19 +76,19 @@ class _ModelCall:
         ) as publisher:
             model_call = cls(req, publisher)
             publisher.publish(
-                ModelInteractionStarted(
-                    model_interaction_id=model_call.id, model=model_call.model
-                )
+                model_interaction_started(model_call.id, model_call.model)
             )
 
             try:
                 yield model_call
             finally:
                 publisher.publish(
-                    ModelInteractionEnded(
-                        model_interaction_id=model_call.id,
-                        model=model_call.model,
-                        usage=model_call.usage,
+                    model_interaction_ended(
+                        model_call.id,
+                        model_call.model,
+                        model_call.usage,
+                        error=model_call.attempt.error,
+                        response_started=model_call.attempt.response_started,
                     )
                 )
 
@@ -222,7 +226,12 @@ class GeminiApiCaller:
             """
             chunks: list[_GeminiApiResponse] = []
 
-            async with _ModelCall.open(req) as model_call:
+            async with (
+                _ModelCall.open(req) as model_call,
+                # Ends the attempt before its start-to-close timeout and limits
+                # retries of failures after the model started responding.
+                model_call.attempt.guard(),
+            ):
                 # The SDK raises a mid-stream error chunk while iterating, so
                 # the translation covers the whole stream, not just opening it.
                 with translate_gemini_errors():
@@ -236,6 +245,7 @@ class GeminiApiCaller:
                     )
 
                     async for chunk in stream:
+                        model_call.attempt.mark_response_started()
                         body = chunk.body or ""
                         chunks.append(
                             _GeminiApiResponse(headers=chunk.headers or {}, body=body)

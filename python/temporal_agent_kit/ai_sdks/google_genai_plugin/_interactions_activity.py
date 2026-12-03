@@ -46,8 +46,6 @@ from google.genai._interactions.types.step_delta import (
     DeltaThoughtSummary,
 )
 from temporal_agent_kit.agent_protocol import (
-    ModelInteractionEnded,
-    ModelInteractionStarted,
     ReplyDelta,
     TextAnnotationDelta,
     ThoughtSummaryDelta,
@@ -64,13 +62,25 @@ from temporal_agent_kit.stream_context import TurnStreamContext
 from temporalio import activity
 
 from temporal_agent_kit.ai_sdks.google_genai_plugin._errors import translate_gemini_errors
+from temporal_agent_kit.ai_sdks.integration_helpers import (
+    ModelCallAttempt,
+    ModelCallRetryPolicy,
+    model_interaction_ended,
+    model_interaction_started,
+)
 from temporal_agent_kit.ai_sdks.google_genai_plugin._interactions_models import (
     _InteractionResult,
 )
 
 
-def make_gemini_interactions_create_streamed(client: GeminiClient):
-    """Build the activity that calls ``interactions.create`` against ``client``."""
+def make_gemini_interactions_create_streamed(
+    client: GeminiClient, model_call_retry: ModelCallRetryPolicy | None = None
+):
+    """Build the activity that calls ``interactions.create`` against ``client``.
+
+    ``model_call_retry`` limits retries of attempts that failed after the model had
+    started responding (see :class:`ModelCallRetryPolicy`; None takes its defaults).
+    """
 
     @activity.defn
     async def gemini_interactions_create_streamed(
@@ -89,7 +99,11 @@ def make_gemini_interactions_create_streamed(client: GeminiClient):
 
         A Gemini client error (4xx other than 408/429) fails the activity
         non-retryably; every other failure stays retryable. The SDK makes one
-        request per attempt: Temporal's retry policy owns retries.
+        request per attempt: Temporal's retry policy owns retries, except that an
+        attempt that fails after the model started responding is retried later,
+        and only a limited number of times, because it may have been billed (see
+        :class:`ModelCallAttempt`). The attempt also ends itself shortly before its
+        start-to-close timeout, so it never keeps streaming alongside its retry.
         """
         collected: list[dict[str, Any]] = []
 
@@ -112,34 +126,41 @@ def make_gemini_interactions_create_streamed(client: GeminiClient):
             # publisher context is still open. Both events carry the requested model; the
             # ended also carries token usage read off the terminal interaction.completed
             # event (so usage stays None if the stream errors before completing).
+            # A failed attempt's ended says why, and whether Temporal will retry; the
+            # started's retry_key/attempt tie the retry to this attempt. ModelCallAttempt
+            # ends the attempt before its start-to-close timeout and limits retries of
+            # failures that happened after the model had started responding.
             model = kwargs.get("model")
             usage: TokenUsage | None = None
+            attempt = ModelCallAttempt(model_call_retry)
             if publisher is not None:
-                publisher.publish(
-                    ModelInteractionStarted(
-                        model_interaction_id=model_interaction_id, model=model
-                    )
-                )
+                publisher.publish(model_interaction_started(model_interaction_id, model))
             try:
-                with translate_gemini_errors():
-                    stream: AsyncStream[
-                        InteractionSSEEvent
-                    ] = await _interactions_without_sdk_retries(client).create(**kwargs)
-                    async for event in stream:
-                        if event_publisher is not None:
-                            event_publisher.handle(event)
-                        if isinstance(event, InteractionCompletedEvent):
-                            usage = _to_token_usage(event.interaction.usage)
-                        collected.append(
-                            event.model_dump(exclude_none=True, mode="json")
+                async with attempt.guard():
+                    with translate_gemini_errors():
+                        stream: AsyncStream[
+                            InteractionSSEEvent
+                        ] = await _interactions_without_sdk_retries(client).create(
+                            **kwargs
                         )
+                        async for event in stream:
+                            attempt.mark_response_started()
+                            if event_publisher is not None:
+                                event_publisher.handle(event)
+                            if isinstance(event, InteractionCompletedEvent):
+                                usage = _to_token_usage(event.interaction.usage)
+                            collected.append(
+                                event.model_dump(exclude_none=True, mode="json")
+                            )
             finally:
                 if publisher is not None:
                     publisher.publish(
-                        ModelInteractionEnded(
-                            model_interaction_id=model_interaction_id,
-                            model=model,
-                            usage=usage,
+                        model_interaction_ended(
+                            model_interaction_id,
+                            model,
+                            usage,
+                            error=attempt.error,
+                            response_started=attempt.response_started,
                         )
                     )
 
